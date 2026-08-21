@@ -1,21 +1,29 @@
-from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, PlainTextResponse
-from typing import Optional, Dict, Any
-from datetime import datetime
-import models
-from models import (
-    InsertConnectionConfig, CreateTableRequest, RenameTableRequest,
-    AddColumnRequest, ModifyColumnRequest, ExecuteQueryRequest,
-    ImportDataRequest, ImportDataResponse, BulkInsertRequest,
-    BulkUpdateRequest, BulkDeleteRequest, CreateIndexRequest,
-    ConstraintRequest
-)
-from database_service import db_service
-from storage import storage
 import os
+from datetime import datetime
+from typing import Any, Dict, Optional
 
+from fastapi import FastAPI, HTTPException, Response
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+import models
+from database_service import db_service
+from models import (
+    AddColumnRequest,
+    BulkDeleteRequest,
+    BulkInsertRequest,
+    BulkUpdateRequest,
+    ConstraintRequest,
+    CreateIndexRequest,
+    CreateTableRequest,
+    ExecuteQueryRequest,
+    ImportDataRequest,
+    InsertConnectionConfig,
+    ModifyColumnRequest,
+    RenameTableRequest,
+)
+from storage import storage
 
 app = FastAPI(title="Omni Core DB Manager API")
 
@@ -129,20 +137,32 @@ async def get_rows(
 
 @app.post("/api/connections/{connection_id}/tables/{table_name}/rows")
 async def insert_row(connection_id: str, table_name: str, data: Dict[str, Any]):
-    """Insert a new row"""
+    """Insert a new row. The row payload arrives wrapped under a "data"
+    key, so the wrapper must be unwrapped before hitting the database
+    service — passing it directly would create a literal "data" column."""
     try:
-        result = db_service.insert_row(connection_id, table_name, data)
+        payload = data.get("data")
+        if not isinstance(payload, dict):
+            raise ValueError("Row payload must be provided under the \"data\" key")
+        result = db_service.insert_row(connection_id, table_name, payload)
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
 
 @app.patch("/api/connections/{connection_id}/tables/{table_name}/rows/{row_id}")
 async def update_row(connection_id: str, table_name: str, row_id: str, data: Dict[str, Any]):
-    """Update a row"""
+    """Update a row. Same "data"-wrapper unwrapping as insert_row."""
     try:
-        result = db_service.update_row(connection_id, table_name, row_id, data)
+        payload = data.get("data")
+        if not isinstance(payload, dict):
+            raise ValueError("Row payload must be provided under the \"data\" key")
+        result = db_service.update_row(connection_id, table_name, row_id, payload)
         return result
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -679,8 +699,9 @@ if os.path.exists(dist_path):
 
 
 if __name__ == "__main__":
-    import uvicorn
     import os
+
+    import uvicorn
     
     # Use port 5000 for production, 8000 for development
     port = int(os.getenv("PORT", "8000"))

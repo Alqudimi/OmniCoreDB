@@ -1,12 +1,14 @@
-from sqlalchemy import create_engine, text, inspect, MetaData, Table, Column, Integer, String, Text, Boolean, Numeric, DateTime, JSON
-from sqlalchemy.engine import Engine
-from typing import Dict, List, Optional, Any, Tuple
-from models import TableMetadata, ColumnMetadata, IndexMetadata, QueryResult, ConnectionConfig
-import time
-import os
-import json
 import csv
 import io
+import json
+import os
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.engine import Engine
+
+from models import ColumnMetadata, ConnectionConfig, IndexMetadata, QueryResult, TableMetadata
 
 
 class DatabaseService:
@@ -14,6 +16,7 @@ class DatabaseService:
     
     def __init__(self):
         self.connections: Dict[str, Engine] = {}
+        self.connection_configs: Dict[str, ConnectionConfig] = {}
     
     def detect_database_type(self, config: Dict[str, Any]) -> Optional[str]:
         """Auto-detect database type from file path or connection string"""
@@ -52,12 +55,28 @@ class DatabaseService:
         else:
             raise ValueError(f"Unsupported database type: {config.type}")
         
-        engine = create_engine(connection_url)
+        if config.type == 'sqlite' and db_path == ':memory:':
+            # In-memory SQLite creates a brand-new database for every
+            # connection unless a single shared connection is used. Without an
+            # explicit pool, all tables and data are silently destroyed between
+            # requests.
+            from sqlalchemy.pool import StaticPool
+            engine = create_engine(
+                connection_url,
+                poolclass=StaticPool,
+                connect_args={"check_same_thread": False},
+            )
+        else:
+            engine = create_engine(connection_url)
         # Test connection
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
         
         self.connections[config.id] = engine
+        # Remember the connection config so methods like explain_query and
+        # create_backup can resolve dialect-specific behavior without reaching
+        # into the global storage singleton.
+        self.connection_configs[config.id] = config
     
     def get_connection(self, connection_id: str) -> Engine:
         """Get a database connection"""
@@ -70,6 +89,7 @@ class DatabaseService:
         if connection_id in self.connections:
             self.connections[connection_id].dispose()
             del self.connections[connection_id]
+        self.connection_configs.pop(connection_id, None)
     
     def get_tables(self, connection_id: str) -> List[TableMetadata]:
         """Get all tables in the database"""
@@ -146,7 +166,7 @@ class DatabaseService:
         # Add primary key as an index
         if pk_constraint and pk_constraint.get('constrained_columns'):
             indexes.append(IndexMetadata(
-                name=pk_constraint.get('name', 'PRIMARY'),
+                name=pk_constraint.get('name') or 'PRIMARY',
                 columns=pk_constraint['constrained_columns'],
                 type="PRIMARY"
             ))
@@ -272,8 +292,19 @@ class DatabaseService:
             conn.commit()
     
     def execute_query(self, connection_id: str, query: str) -> QueryResult:
-        """Execute a custom SQL query"""
+        """Execute a custom SQL query. Only read-only statements are allowed
+        here; mutating operations must go through the dedicated row/bulk
+        endpoints so every write is tracked and validated."""
         engine = self.get_connection(connection_id)
+        stripped = query.strip().upper()
+        if not stripped.startswith(("SELECT", "EXPLAIN", "WITH")) or any(
+            keyword in stripped
+            for keyword in (
+                "INSERT", "UPDATE", "DELETE", "DROP", "ALTER",
+                "CREATE", "TRUNCATE", "ATTACH", "DETACH", "REINDEX",
+            )
+        ):
+            raise ValueError("Only read-only queries (SELECT/EXPLAIN) are allowed")
         start_time = time.time()
         
         with engine.connect() as conn:
@@ -376,34 +407,37 @@ class DatabaseService:
         """Drop a column from a table"""
         engine = self.get_connection(connection_id)
         
-        if engine.dialect.name == 'sqlite':
-            raise ValueError("SQLite does not support dropping columns directly")
-        
+        # SQLite 3.35+ supports ALTER TABLE DROP COLUMN natively, so do not
+        # assume the limitation up front; surface failures as a clear error.
         query = f"ALTER TABLE {table_name} DROP COLUMN {column_name}"
         
         with engine.connect() as conn:
-            conn.execute(text(query))
+            try:
+                conn.execute(text(query))
+            except Exception as e:
+                raise ValueError(f"Cannot drop column {column_name}: {e!s}") from e
             conn.commit()
     
     def modify_column(self, connection_id: str, table_name: str, column_name: str, changes: Dict[str, Any]) -> None:
-        """Modify a column"""
+        """Modify a column. Column renaming works on SQLite 3.25+; type
+        changes are delegated to dialect-specific DDL and any failure is
+        surfaced as a clear ValueError."""
         engine = self.get_connection(connection_id)
-        
-        if engine.dialect.name == 'sqlite':
-            raise ValueError("SQLite does not support column modification directly")
-        
+
         with engine.connect() as conn:
-            if changes.get('newName'):
-                query = f"ALTER TABLE {table_name} RENAME COLUMN {column_name} TO {changes['newName']}"
-                conn.execute(text(query))
-            
             if changes.get('type'):
+                if engine.dialect.name == 'sqlite':
+                    # SQLite cannot retype an existing column in place.
+                    raise ValueError("SQLite cannot retype an existing column")
                 if engine.dialect.name == 'postgresql':
                     query = f"ALTER TABLE {table_name} ALTER COLUMN {column_name} TYPE {changes['type']}"
                 else:  # MySQL
                     query = f"ALTER TABLE {table_name} MODIFY COLUMN {column_name} {changes['type']}"
                 conn.execute(text(query))
-            
+            if changes.get('newName'):
+                query = f"ALTER TABLE {table_name} RENAME COLUMN {column_name} TO {changes['newName']}"
+                conn.execute(text(query))
+
             conn.commit()
     
     def export_data(self, connection_id: str, table_name: str, format: str) -> str:
@@ -495,12 +529,12 @@ class DatabaseService:
                     self.insert_row(connection_id, table_name, cleaned_row)
                     imported += 1
                 except Exception as e:
-                    errors.append(f"Row {i + 1}: {str(e)}")
+                    errors.append(f"Row {i + 1}: {e!s}")
             
             return {"imported": imported, "errors": errors}
         
         except Exception as e:
-            raise ValueError(f"Import failed: {str(e)}")
+            raise ValueError(f"Import failed: {e!s}") from e
     
     def _get_primary_key_column(self, connection_id: str, table_name: str) -> str:
         """Get the primary key column name"""
@@ -525,7 +559,7 @@ class DatabaseService:
                     conn.execute(text(query), row)
                     inserted += 1
                 except Exception as e:
-                    errors.append(f"Row {i + 1}: {str(e)}")
+                    errors.append(f"Row {i + 1}: {e!s}")
             
             conn.commit()
         
@@ -719,7 +753,7 @@ class DatabaseService:
                     "type": "CHECK",
                     "expression": cc.get("sqltext")
                 })
-        except:
+        except Exception:
             pass  # Not all databases support check constraints
         
         # Get foreign key constraints
@@ -766,9 +800,8 @@ class DatabaseService:
     
     def explain_query(self, connection_id: str, query: str, analyze: bool = False) -> Dict[str, Any]:
         """Explain/analyze a query to show execution plan"""
-        from storage import storage
         engine = self.get_connection(connection_id)
-        connection_config = storage.get_connection(connection_id)
+        connection_config = self.connection_configs[connection_id]
         
         start_time = time.time()
         warnings = []
@@ -788,7 +821,7 @@ class DatabaseService:
                     else:
                         plan = str(plan_data)
                         
-                except Exception as e:
+                except Exception:
                     # Fallback to simple EXPLAIN
                     result = conn.execute(text(f"EXPLAIN {query}"))
                     rows = result.fetchall()
@@ -855,10 +888,8 @@ class DatabaseService:
                      format: str = "sql", include_schema: bool = True, 
                      include_data: bool = True) -> Tuple[str, int]:
         """Create a database backup"""
-        from storage import storage
         engine = self.get_connection(connection_id)
         inspector = inspect(engine)
-        connection_config = storage.get_connection(connection_id)
         
         # Get tables to backup
         if tables is None:
@@ -904,7 +935,9 @@ class DatabaseService:
                                 if val is None:
                                     values.append("NULL")
                                 elif isinstance(val, str):
-                                    escaped_val = val.replace('\\', '\\\\').replace("'", "\\'")
+                                    # SQL-standard escaping: a single quote is represented by
+                                    # two consecutive quotes so the dump survives a round-trip restore.
+                                    escaped_val = val.replace("'", "''")
                                     values.append(f"'{escaped_val}'")
                                 elif isinstance(val, (int, float)):
                                     values.append(str(val))
@@ -929,8 +962,11 @@ class DatabaseService:
                         row_dict = dict(zip(columns, row))
                         # Convert non-serializable types
                         for key, val in row_dict.items():
-                            if isinstance(val, (datetime,)):
-                                row_dict[key] = val.isoformat()
+                            # Convert non-serializable types to JSON-safe values.
+                            if isinstance(val, bytes):
+                                row_dict[key] = val.decode("utf-8", errors="replace")
+                            elif not isinstance(val, (str, int, float, bool)) and val is not None:
+                                row_dict[key] = str(val)
                         table_data.append(row_dict)
                     
                     backup_obj[table_name] = {
@@ -961,7 +997,7 @@ class DatabaseService:
                         conn.commit()
                         executed += 1
                     except Exception as e:
-                        errors.append(f"Error executing: {stmt[:50]}... - {str(e)}")
+                        errors.append(f"Error executing: {stmt[:50]}... - {e!s}")
             
             return {"executed": executed, "errors": errors}
             
@@ -971,11 +1007,32 @@ class DatabaseService:
             
             with engine.connect() as conn:
                 for table_name, table_data in backup_data.items():
+                    # Re-create the table schema from the backup so a JSON dump
+                    # restores into an empty database without the caller having
+                    # to pre-create tables.
+                    schema = table_data.get("schema")
+                    if schema and schema.get("columns"):
+                        col_defs = []
+                        for col in schema["columns"]:
+                            col_def = f"{col['name']} {col['type']}"
+                            primary_key = schema.get("primaryKey", [])
+                            if col["name"] in primary_key or col.get("primaryKey"):
+                                col_def += " PRIMARY KEY"
+                            if not col.get("nullable", True):
+                                col_def += " NOT NULL"
+                            if col.get("defaultValue") is not None:
+                                col_def += f" DEFAULT {col['defaultValue']}"
+                            col_defs.append(col_def)
+                        try:
+                            conn.execute(text(
+                                f"CREATE TABLE IF NOT EXISTS {table_name} ({', '.join(col_defs)})"))
+                            conn.commit()
+                        except Exception as e:
+                            errors.append(f"Error creating table {table_name}: {e!s}")
                     if table_data.get("data"):
                         for row in table_data["data"]:
                             try:
                                 columns = list(row.keys())
-                                values = [row[col] for col in columns]
                                 
                                 placeholders = ', '.join([f":{col}" for col in columns])
                                 insert_query = f"INSERT INTO {table_name} ({', '.join(columns)}) VALUES ({placeholders})"
@@ -983,7 +1040,7 @@ class DatabaseService:
                                 conn.execute(text(insert_query), row)
                                 conn.commit()
                             except Exception as e:
-                                errors.append(f"Error inserting into {table_name}: {str(e)}")
+                                errors.append(f"Error inserting into {table_name}: {e!s}")
             
             return {"restored": len(backup_data), "errors": errors}
     

@@ -1,9 +1,19 @@
-from typing import Dict, Optional, List
-from models import (ConnectionConfig, InsertConnectionConfig, DatabaseType, QueryHistory,
-                   SavedQuery, InsertSavedQuery, SlowQuery, PerformanceMetrics, 
-                   DataValidation, BackupMetadata)
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
+from typing import Dict, List, Optional
+
+from models import (
+    BackupMetadata,
+    ConnectionConfig,
+    DatabaseType,
+    DataValidation,
+    InsertConnectionConfig,
+    InsertSavedQuery,
+    PerformanceMetrics,
+    QueryHistory,
+    SavedQuery,
+    SlowQuery,
+)
 
 
 class MemStorage:
@@ -43,17 +53,24 @@ class MemStorage:
         return connection
     
     def delete_connection(self, connection_id: str) -> None:
-        """Delete a connection"""
-        if connection_id in self.connections:
-            del self.connections[connection_id]
-        # Also delete query history for this connection
-        if connection_id in self.query_history_by_connection:
-            query_ids = self.query_history_by_connection[connection_id]
-            for query_id in query_ids:
-                if query_id in self.query_history:
-                    del self.query_history[query_id]
-            del self.query_history_by_connection[connection_id]
-    
+        """Delete a connection and all of its associated state. Without this
+        the slow queries, saved queries, validations and backup metadata of a
+        deleted connection would linger in memory forever."""
+        self.connections.pop(connection_id, None)
+        self.query_history.pop(connection_id, None)
+        self.slow_queries.pop(connection_id, None)
+        self.saved_queries.pop(connection_id, None)
+        self.data_validations.pop(connection_id, None)
+        self.backups.pop(connection_id, None)
+        self.performance_metrics.pop(connection_id, None)
+        # Per-connection indexes reference entries that were removed above,
+        # so drop them too or lookups would yield inconsistent results.
+        self.query_history_by_connection.pop(connection_id, None)
+        self.saved_queries_by_connection.pop(connection_id, None)
+        self.slow_queries_by_connection.pop(connection_id, None)
+        self.validations_by_connection.pop(connection_id, None)
+        self.backups_by_connection.pop(connection_id, None)
+
     def add_query_history(self, connection_id: str, query: str, execution_time: float, 
                           success: bool, row_count: Optional[int] = None, error: Optional[str] = None) -> QueryHistory:
         """Add a query to history"""
@@ -62,7 +79,7 @@ class MemStorage:
             id=query_id,
             connectionId=connection_id,
             query=query,
-            timestamp=datetime.utcnow().isoformat(),
+            timestamp=datetime.now(timezone.utc).isoformat(),
             executionTime=execution_time,
             success=success,
             rowCount=row_count,
@@ -99,7 +116,7 @@ class MemStorage:
     def create_saved_query(self, connection_id: str, query_data: InsertSavedQuery) -> SavedQuery:
         """Create a saved query"""
         query_id = str(uuid.uuid4())
-        now = datetime.utcnow().isoformat()
+        now = datetime.now(timezone.utc).isoformat()
         saved_query = SavedQuery(
             id=query_id,
             connectionId=connection_id,
@@ -135,7 +152,7 @@ class MemStorage:
             id=saved_query.id,
             connectionId=saved_query.connectionId,
             createdAt=saved_query.createdAt,
-            updatedAt=datetime.utcnow().isoformat(),
+            updatedAt=datetime.now(timezone.utc).isoformat(),
             **query_data.model_dump()
         )
         self.saved_queries[query_id] = updated_query
@@ -159,7 +176,7 @@ class MemStorage:
             connectionId=connection_id,
             query=query,
             executionTime=execution_time,
-            timestamp=datetime.utcnow().isoformat(),
+            timestamp=datetime.now(timezone.utc).isoformat(),
             rowCount=row_count
         )
         self.slow_queries[query_id] = slow_query
@@ -209,7 +226,7 @@ class MemStorage:
         validation_obj = DataValidation(
             id=validation_id,
             connectionId=connection_id,
-            **validation.model_dump(exclude={'id'})
+            **validation.model_dump(exclude={'id', 'connectionId'})
         )
         self.data_validations[validation_id] = validation_obj
         
@@ -246,7 +263,7 @@ class MemStorage:
             filename=filename,
             format=format,
             size=size,
-            timestamp=datetime.utcnow().isoformat(),
+            timestamp=datetime.now(timezone.utc).isoformat(),
             tables=tables,
             status="completed"
         )
